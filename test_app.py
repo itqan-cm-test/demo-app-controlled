@@ -20,6 +20,14 @@ class AppTest(unittest.TestCase):
         self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
         self.assertIn("default-src 'none'", headers["Content-Security-Policy"])
 
+    def test_cross_origin_headers_are_sent_on_every_page(self):
+        for page in ("/", "/health", "/no-such-page"):
+            with self.subTest(page=page):
+                headers = self.client.get(page).headers
+                self.assertEqual(headers["Cross-Origin-Embedder-Policy"], "require-corp")
+                self.assertEqual(headers["Cross-Origin-Opener-Policy"], "same-origin")
+                self.assertEqual(headers["Cross-Origin-Resource-Policy"], "same-origin")
+
 
 if __name__ == "__main__":
     unittest.main()

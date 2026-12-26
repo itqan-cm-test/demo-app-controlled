@@ -1,5 +1,7 @@
 # Checks run on every pull request. A release happens only when somebody presses "Run workflow", and then:
-# all four checks pass -> a named reviewer approves the "production" environment -> the release is published.
+# all four checks pass -> the package is built once and started in "development" -> the same package is tested in "test"
+# -> a named reviewer approves the "production" environment -> that same package is published as the release.
+# Each environment is a separate temporary GitHub machine, not a permanent server.
 name: release
 
 on:
@@ -62,18 +64,82 @@ jobs:
           fail_action: true
           allow_issue_writing: false
 
-  deploy:
+  deploy-development:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     needs: [unit-tests, code-scan, dependency-check, web-security-test]
+    runs-on: ubuntu-latest
+    environment: development
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Build the package
+        run: |
+          zip app.zip app.py requirements.txt
+          sha256sum app.zip
+      - name: Start the package and check that it answers
+        run: |
+          unzip -q app.zip -d "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          pip install -r requirements.txt
+          nohup waitress-serve --listen=127.0.0.1:8080 app:app > app.log 2>&1 &
+          curl --retry 15 --retry-delay 1 --retry-connrefused --fail http://127.0.0.1:8080/health
+      - uses: actions/upload-artifact@v7
+        with:
+          name: app-package
+          path: app.zip
+          if-no-files-found: error
+
+  deploy-test:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [deploy-development]
+    runs-on: ubuntu-latest
+    environment: test
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-package
+          path: package
+      - name: Run the unit tests against the package
+        run: |
+          sha256sum package/app.zip
+          unzip -q package/app.zip -d "$RUNNER_TEMP/app"
+          cp test_app.py "$RUNNER_TEMP/app/"
+          cd "$RUNNER_TEMP/app"
+          pip install -r requirements.txt
+          python -m unittest -v
+      - name: Start the package and check the running app
+        run: |
+          cd "$RUNNER_TEMP/app"
+          nohup waitress-serve --listen=127.0.0.1:8080 app:app > app.log 2>&1 &
+          curl --retry 15 --retry-delay 1 --retry-connrefused --fail http://127.0.0.1:8080/health
+          curl --silent --show-error --fail --dump-header headers.txt --output page.html http://127.0.0.1:8080/
+          grep "ITQAN lab demo app" page.html
+          grep -i "^Cross-Origin-Embedder-Policy: require-corp" headers.txt
+          grep -i "^Cross-Origin-Opener-Policy: same-origin" headers.txt
+          grep -i "^Cross-Origin-Resource-Policy: same-origin" headers.txt
+
+  deploy:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [deploy-test]
     runs-on: ubuntu-latest
     environment: production
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: app-package
+          path: package
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          zip app.zip app.py requirements.txt
-          gh release create "v1.0.${{ github.run_number }}" app.zip --target "$GITHUB_SHA" --notes "Lab test release"
+          sha256sum package/app.zip
+          gh release create "v1.0.${{ github.run_number }}" package/app.zip --target "$GITHUB_SHA" --notes "Lab test release"
